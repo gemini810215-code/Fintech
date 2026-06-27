@@ -1,0 +1,12 @@
+{
+  "name": "ai-stock-research-dashboard-mobile-complete-v4",
+  "version": "4.0.0",
+  "private": true,
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {}
+}
