@@ -314,6 +314,40 @@ async function resolveSymbol(input) {
   };
 }
 
+
+function toStooqSymbol(symbol) {
+  const s = String(symbol || '').toLowerCase();
+  if (/^\d{4}\.tw$/.test(s)) return s;
+  if (/^\d{4}\.two$/.test(s)) return s.replace('.two', '.tw');
+  if (/^[a-z.\-]+$/.test(s) && !s.includes('.')) return s + '.us';
+  return s;
+}
+
+async function getStooqChart(symbol, range) {
+  const key = 'stooq:' + symbol + ':' + (range || '1y');
+  const hit = cacheGet(key);
+  if (hit) return hit;
+  const stooq = toStooqSymbol(symbol);
+  const url = 'https://stooq.com/q/d/l/?s=' + encodeURIComponent(stooq) + '&i=d';
+  try {
+    const csv = await fetchText(url, 3200);
+    const lines = csv.trim().split(/\r?\n/).slice(1);
+    let points = lines.map(line => {
+      const parts = line.split(',');
+      return { date: parts[0], value: n(parts[4]) };
+    }).filter(p => p.date && p.value !== null);
+    if (range === '5d') points = points.slice(-5);
+    else if (range === '1mo') points = points.slice(-24);
+    else if (range === '3mo') points = points.slice(-66);
+    else if (range === '1y') points = points.slice(-260);
+    else if (range === '5y') points = points.slice(-1300);
+    if (!points.length) throw new Error('stooq unavailable');
+    return cacheSet(key, { meta: { currency: symbol.endsWith('.TW') || symbol.endsWith('.TWO') ? 'TWD' : 'USD' }, points, source: 'stooq' });
+  } catch (err) {
+    return cacheSet(key, { meta: {}, points: [], error: err.message });
+  }
+}
+
 async function getChart(symbol, range, interval) {
   const key = 'chart:' + symbol + ':' + range + ':' + interval;
   const hit = cacheGet(key);
@@ -328,6 +362,8 @@ async function getChart(symbol, range, interval) {
     const points = timestamps.map((t, i) => ({ date: new Date(t * 1000).toISOString().slice(0, 10), value: n(close[i]) })).filter(p => p.value !== null);
     return cacheSet(key, { meta: result.meta || {}, points });
   } catch (err) {
+    const fallback = await getStooqChart(symbol, range || '1y');
+    if (fallback && Array.isArray(fallback.points) && fallback.points.length) return cacheSet(key, fallback);
     return cacheSet(key, { meta: {}, points: [], error: err.message });
   }
 }
@@ -386,6 +422,117 @@ function quoteFromSummaryAndChart(symbol, summary, chart) {
   };
 }
 
+
+async function getYahooQuoteFast(symbol) {
+  const key = 'quote-fast:' + symbol;
+  const hit = cacheGet(key);
+  if (hit) return hit;
+  const url = 'https://query1.finance.yahoo.com/v7/finance/quote?symbols=' + encodeURIComponent(symbol);
+  try {
+    const data = await fetchJson(url, 2600);
+    const row = data && data.quoteResponse && data.quoteResponse.result && data.quoteResponse.result[0];
+    return cacheSet(key, row || null);
+  } catch (err) {
+    return cacheSet(key, null);
+  }
+}
+
+function mergeQuoteFast(quote, row) {
+  if (!row) return quote;
+  quote.name = quote.name || row.longName || row.shortName || row.displayName || null;
+  quote.shortName = quote.shortName || row.shortName || row.displayName || null;
+  quote.exchange = quote.exchange || row.fullExchangeName || row.exchange || null;
+  quote.currency = quote.currency || row.currency || null;
+  quote.currentPrice = quote.currentPrice ?? n(row.regularMarketPrice);
+  quote.previousClose = quote.previousClose ?? n(row.regularMarketPreviousClose);
+  quote.change = quote.change ?? n(row.regularMarketChange);
+  quote.changePercent = quote.changePercent ?? n(row.regularMarketChangePercent);
+  quote.marketCap = quote.marketCap ?? n(row.marketCap);
+  quote.pe = quote.pe ?? n(row.trailingPE);
+  quote.forwardPe = quote.forwardPe ?? n(row.forwardPE);
+  quote.eps = quote.eps ?? n(row.epsTrailingTwelveMonths);
+  quote.pb = quote.pb ?? n(row.priceToBook);
+  quote.fiftyTwoWeekHigh = n(row.fiftyTwoWeekHigh);
+  quote.fiftyTwoWeekLow = n(row.fiftyTwoWeekLow);
+  quote.averageVolume = n(row.averageDailyVolume3Month || row.averageDailyVolume10Day);
+  return quote;
+}
+
+async function getFinancialTimeseries(symbol) {
+  const key = 'fin-ts:' + symbol;
+  const hit = cacheGet(key);
+  if (hit) return hit;
+  const now = Math.floor(Date.now() / 1000);
+  const period1 = now - 60 * 60 * 24 * 365 * 7;
+  const types = [
+    'annualTotalRevenue',
+    'annualGrossProfit',
+    'annualOperatingIncome',
+    'annualNetIncome',
+    'annualDilutedEPS',
+    'annualBasicEPS',
+    'annualOperatingCashFlow',
+    'annualFreeCashFlow',
+    'annualCapitalExpenditure',
+    'annualTotalAssets',
+    'annualTotalLiabilitiesNetMinorityInterest',
+    'annualStockholdersEquity'
+  ].join(',');
+  const url = 'https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/' + encodeURIComponent(symbol) + '?symbol=' + encodeURIComponent(symbol) + '&type=' + encodeURIComponent(types) + '&period1=' + period1 + '&period2=' + now;
+  try {
+    const data = await fetchJson(url, 3300);
+    return cacheSet(key, data || {});
+  } catch (err) {
+    return cacheSet(key, { error: err.message });
+  }
+}
+
+function buildFinancialsFromTimeseries(data) {
+  const result = data && data.timeseries && Array.isArray(data.timeseries.result) ? data.timeseries.result : [];
+  const map = {};
+  result.forEach(block => {
+    const type = (block.meta && Array.isArray(block.meta.type) && block.meta.type[0]) || Object.keys(block).find(k => /^annual/.test(k));
+    const rows = type && Array.isArray(block[type]) ? block[type] : [];
+    rows.forEach(row => {
+      const date = row.asOfDate || row.period || row.endDate || row.date;
+      const year = date ? String(date).slice(0, 4) : null;
+      const value = rawValue(row.reportedValue || row.value || row.raw || row);
+      if (!year || value === null) return;
+      map[year] = map[year] || { year };
+      if (type === 'annualTotalRevenue') map[year].revenue = value;
+      if (type === 'annualGrossProfit') map[year].grossProfit = value;
+      if (type === 'annualOperatingIncome') map[year].operatingIncome = value;
+      if (type === 'annualNetIncome') map[year].netIncome = value;
+      if (type === 'annualDilutedEPS' || type === 'annualBasicEPS') map[year].eps = map[year].eps ?? value;
+      if (type === 'annualOperatingCashFlow') map[year].cashFlow = value;
+      if (type === 'annualFreeCashFlow') map[year].freeCashFlow = value;
+      if (type === 'annualCapitalExpenditure') map[year].capex = value;
+      if (type === 'annualTotalAssets') map[year].assets = value;
+      if (type === 'annualTotalLiabilitiesNetMinorityInterest') map[year].liabilities = value;
+      if (type === 'annualStockholdersEquity') map[year].equity = value;
+    });
+  });
+  return Object.keys(map).sort().slice(-5).map(y => finalizeFinancialRow(map[y]));
+}
+
+function finalizeFinancialRow(row) {
+  if (!row) return row;
+  if (row.revenue && row.grossProfit !== null && row.grossProfit !== undefined) row.grossMargin = row.grossProfit / row.revenue;
+  if (row.revenue && row.netIncome !== null && row.netIncome !== undefined) row.netMargin = row.netIncome / row.revenue;
+  if (row.assets && row.liabilities !== null && row.liabilities !== undefined) row.debtRatio = row.liabilities / row.assets;
+  if (row.equity && row.netIncome !== null && row.netIncome !== undefined) row.roe = row.netIncome / row.equity;
+  if (row.assets && row.netIncome !== null && row.netIncome !== undefined) row.roa = row.netIncome / row.assets;
+  if ((row.freeCashFlow === null || row.freeCashFlow === undefined) && row.cashFlow !== null && row.cashFlow !== undefined) row.freeCashFlow = row.cashFlow + (row.capex || 0);
+  return row;
+}
+
+function mergeFinancialRows(primary, fallback) {
+  const map = {};
+  (fallback || []).forEach(r => { if (r && r.year) map[r.year] = Object.assign({}, r); });
+  (primary || []).forEach(r => { if (r && r.year) map[r.year] = Object.assign({}, map[r.year] || {}, r); });
+  return Object.keys(map).sort().slice(-5).map(y => finalizeFinancialRow(map[y]));
+}
+
 async function getQuote(symbol) {
   const [chart, summary] = await Promise.all([
     getChart(symbol, '5d', '1d'),
@@ -442,7 +589,7 @@ function buildFinancials(summary) {
     map[y].capex = rawValue(r.capitalExpenditures);
     if (map[y].cashFlow !== null) map[y].freeCashFlow = map[y].cashFlow + (map[y].capex || 0);
   });
-  Object.keys(map).sort().slice(-5).forEach(y => years.push(map[y]));
+  Object.keys(map).sort().slice(-5).forEach(y => years.push(finalizeFinancialRow(map[y])));
   return years;
 }
 
@@ -533,23 +680,32 @@ async function buildCompetitors(symbol, hints) {
     };
   });
   const tasks = symbols.map(async (s, i) => {
-    const q = await withTimeout(getQuote(s), 1800, null);
+    const [q, sum, ts] = await Promise.all([
+      withTimeout(getQuote(s), 1800, null),
+      withTimeout(getQuoteSummary(s), 1800, {}),
+      withTimeout(getFinancialTimeseries(s), 1800, {})
+    ]);
     if (!q) return fallbackRows[i];
+    const fin = mergeFinancialRows(buildFinancials(sum || {}), buildFinancialsFromTimeseries(ts || {}));
+    const latest = fin[fin.length - 1] || {};
+    const prev = fin[fin.length - 2] || {};
     const hint = getHints(s, { industry: null }, q);
     return Object.assign({}, fallbackRows[i], {
       name: q.name || fallbackRows[i].name || s,
       marketCap: q.marketCap,
-      grossMargin: q.grossMargin,
-      netMargin: q.profitMargin,
-      eps: q.eps,
+      revenue: latest.revenue,
+      grossMargin: q.grossMargin ?? latest.grossMargin,
+      netMargin: q.profitMargin ?? latest.netMargin,
+      eps: q.eps ?? latest.eps,
       pe: q.pe || q.forwardPe,
-      growth: q.revenueGrowth,
+      roe: latest.roe,
+      growth: q.revenueGrowth ?? (latest.revenue && prev.revenue ? (latest.revenue - prev.revenue) / prev.revenue : null),
       position: hint.industry || fallbackRows[i].position,
       advantage: primaryAdvantage(s, hint),
       risk: primaryRisk(s, hint)
     });
   });
-  return await withTimeout(Promise.all(tasks), 2200, fallbackRows);
+  return await withTimeout(Promise.all(tasks), 2600, fallbackRows);
 }
 
 function primaryAdvantage(symbol, hints) {
@@ -570,15 +726,53 @@ function primaryRisk(symbol, hints) {
   return '景氣循環與競爭壓力';
 }
 
-function describeCompany(symbol, quote, hints) {
+function describeCompany(symbol, quote, hints, technical) {
   const name = quote.name || quote.shortName || symbol;
   const products = hints.products || '主要產品或服務資料暫時無法取得';
   const model = hints.model || '商業模式資料暫時無法取得';
   const industry = hints.industry || '資料暫時無法取得';
-  return name + ' 屬於 ' + industry + ' 相關公司，主要產品或服務包含 ' + products + '。其商業模式可概括為：' + model + '。本頁以免費公開資料整理股價、財報、同業與新聞訊號，若部分欄位缺漏，代表資料源暫時無法取得或該公司未完整揭露。';
+  const pricePart = quote.currentPrice ? '目前股價約 ' + fmtMoney(quote.currentPrice, quote.currency) + '，今日變動約 ' + displayPercent((quote.changePercent || 0) / 100) + '。' : '';
+  const trendPart = technical && technical.return1y !== null ? '近一年股價報酬約 ' + displayPercent(technical.return1y) + '，可作為市場預期變化的參考。' : '';
+  return name + ' 屬於 ' + industry + ' 相關公司，主要產品或服務包含 ' + products + '。其商業模式可概括為：' + model + '。' + pricePart + trendPart + '本頁以免費公開資料整理股價、財報、同業與新聞訊號；若部分欄位缺漏，代表資料源暫時無法取得或該公司未完整揭露。';
 }
 
-function computeScore(quote, financials, news) {
+function computeTechnical(points, quote) {
+  const vals = (points || []).map(p => n(p.value)).filter(v => v !== null);
+  if (!vals.length) {
+    return { hasPriceHistory: false, return1y: null, return3m: null, maxDrawdown: null, volatility: null, ma50: null, ma200: null, distanceToMa200: null, latest: quote.currentPrice ?? null };
+  }
+  const latest = vals[vals.length - 1];
+  const first = vals[0];
+  const at = idx => vals[Math.max(0, Math.min(vals.length - 1, idx))];
+  const return1y = first ? (latest - first) / first : null;
+  const return3m = vals.length > 63 && at(vals.length - 64) ? (latest - at(vals.length - 64)) / at(vals.length - 64) : return1y;
+  let peak = vals[0], maxDrawdown = 0;
+  vals.forEach(v => { peak = Math.max(peak, v); if (peak) maxDrawdown = Math.min(maxDrawdown, (v - peak) / peak); });
+  const rets = [];
+  for (let i = 1; i < vals.length; i++) if (vals[i-1]) rets.push((vals[i] - vals[i-1]) / vals[i-1]);
+  const avg = rets.length ? rets.reduce((a,b)=>a+b,0)/rets.length : 0;
+  const variance = rets.length ? rets.reduce((a,b)=>a+Math.pow(b-avg,2),0)/rets.length : 0;
+  const volatility = Math.sqrt(variance) * Math.sqrt(252);
+  const avgN = count => vals.slice(-count).reduce((a,b)=>a+b,0) / Math.min(count, vals.length);
+  const ma50 = vals.length >= 20 ? avgN(Math.min(50, vals.length)) : null;
+  const ma200 = vals.length >= 80 ? avgN(Math.min(200, vals.length)) : null;
+  return {
+    hasPriceHistory: vals.length >= 20,
+    points: vals.length,
+    latest,
+    return1y,
+    return3m,
+    maxDrawdown,
+    volatility,
+    ma50,
+    ma200,
+    distanceToMa200: ma200 ? (latest - ma200) / ma200 : null,
+    fiftyTwoWeekRangePos: quote.fiftyTwoWeekHigh && quote.fiftyTwoWeekLow && quote.fiftyTwoWeekHigh !== quote.fiftyTwoWeekLow ? (latest - quote.fiftyTwoWeekLow) / (quote.fiftyTwoWeekHigh - quote.fiftyTwoWeekLow) : null
+  };
+}
+
+function computeScore(quote, financials, news, technical) {
+  technical = technical || computeTechnical([], quote);
   const latest = financials[financials.length - 1] || {};
   const prev = financials[financials.length - 2] || {};
   const revenueGrowth = quote.revenueGrowth !== null && quote.revenueGrowth !== undefined ? quote.revenueGrowth : (latest.revenue && prev.revenue ? (latest.revenue - prev.revenue) / prev.revenue : null);
@@ -586,25 +780,46 @@ function computeScore(quote, financials, news) {
   const grossMargin = quote.grossMargin !== null && quote.grossMargin !== undefined ? quote.grossMargin : latest.grossMargin;
   const debtRatio = latest.debtRatio;
   const pe = quote.pe || quote.forwardPe;
-  const newsScore = news.length ? news.reduce((acc, x) => acc + (x.sentiment === '正面' ? 1 : x.sentiment === '負面' ? -1 : 0), 0) / news.length : 0;
-  const growth = clampScore(55 + numOr(revenueGrowth, 0) * 180 + numOr(quote.earningsGrowth, 0) * 80);
-  const profitability = clampScore(50 + numOr(profitMargin, 0) * 160 + numOr(grossMargin, 0) * 50 + (latest.netIncome > 0 ? 8 : 0));
-  const safety = clampScore(65 - numOr(debtRatio, 0.45) * 35 + (latest.freeCashFlow > 0 ? 10 : 0));
-  const moat = clampScore(68 + (quote.marketCap && quote.marketCap > 100000000000 ? 10 : 0) + (grossMargin && grossMargin > 0.4 ? 8 : 0));
-  const valuation = clampScore(70 - Math.max(0, numOr(pe, 25) - 25) * 1.1 + (pe && pe < 20 ? 8 : 0));
-  const newsSentiment = clampScore(55 + newsScore * 30);
-  const longTerm = clampScore((growth + profitability + safety + moat) / 4 + 4);
-  const overall = Math.round((growth * 0.18 + profitability * 0.18 + safety * 0.16 + moat * 0.16 + valuation * 0.14 + newsSentiment * 0.08 + longTerm * 0.10));
+  const hasFinancials = financials.some(r => r.revenue || r.netIncome || r.cashFlow || r.assets);
+  const newsScoreRaw = news.length ? news.reduce((acc, x) => acc + (x.sentiment === '正面' ? 1 : x.sentiment === '負面' ? -1 : 0), 0) / news.length : 0;
+
+  const trendBoost = numOr(technical.return1y, 0) * 42 + numOr(technical.return3m, 0) * 24 + numOr(technical.distanceToMa200, 0) * 18;
+  const riskPenalty = Math.max(0, Math.abs(numOr(technical.maxDrawdown, 0)) - 0.22) * 55 + Math.max(0, numOr(technical.volatility, 0.28) - 0.35) * 42;
+
+  const growthBase = revenueGrowth !== null && revenueGrowth !== undefined
+    ? 52 + revenueGrowth * 150 + numOr(quote.earningsGrowth, 0) * 70 + numOr(technical.return3m, 0) * 18
+    : 50 + trendBoost * 0.9;
+  const profitabilityBase = profitMargin !== null || grossMargin !== null || latest.netIncome !== undefined
+    ? 48 + numOr(profitMargin, 0) * 155 + numOr(grossMargin, 0) * 42 + (latest.netIncome > 0 ? 8 : latest.netIncome < 0 ? -10 : 0) + (quote.eps > 0 ? 5 : quote.eps < 0 ? -10 : 0)
+    : 47 + (quote.eps > 0 ? 8 : 0) + (pe && pe > 0 ? 4 : 0) + Math.max(-10, Math.min(10, numOr(technical.return1y, 0) * 18));
+  const safetyBase = debtRatio !== null && debtRatio !== undefined
+    ? 72 - debtRatio * 42 + (latest.freeCashFlow > 0 ? 10 : latest.freeCashFlow < 0 ? -10 : 0) - riskPenalty * 0.35
+    : 63 - riskPenalty + (technical.hasPriceHistory ? 3 : -6);
+  const moatBase = 55 + (quote.marketCap ? Math.min(18, Math.log10(Math.max(quote.marketCap, 1)) - 8) * 3 : 0) + (grossMargin && grossMargin > 0.4 ? 8 : 0) + (quote.averageVolume ? 3 : 0);
+  const valuationBase = pe
+    ? 75 - Math.max(0, pe - 18) * 1.25 + Math.max(0, 18 - pe) * 0.45 + (revenueGrowth && revenueGrowth > 0.15 ? 6 : 0)
+    : 55 - Math.max(0, numOr(technical.return1y, 0) - 0.8) * 18;
+  const newsSentiment = clampScore(55 + newsScoreRaw * 34 + (news.length >= 5 ? 2 : -3));
+
+  const growth = clampScore(growthBase);
+  const profitability = clampScore(profitabilityBase);
+  const safety = clampScore(safetyBase);
+  const moat = clampScore(moatBase);
+  const valuation = clampScore(valuationBase);
+  const longTerm = clampScore(growth * 0.28 + profitability * 0.24 + safety * 0.22 + moat * 0.18 + Math.max(-8, Math.min(8, numOr(technical.return1y, 0) * 10)));
+  const confidence = clampScore((hasFinancials ? 42 : 18) + (technical.hasPriceHistory ? 24 : 0) + (quote.currentPrice ? 12 : 0) + (quote.marketCap ? 8 : 0) + (news.length ? 10 : 0));
+  const overall = Math.round((growth * 0.18 + profitability * 0.18 + safety * 0.16 + moat * 0.15 + valuation * 0.14 + newsSentiment * 0.08 + longTerm * 0.11));
   return {
     overall,
+    confidence,
     items: [
-      { label: '成長性', score: Math.round(growth), note: growthNote(revenueGrowth) },
-      { label: '獲利能力', score: Math.round(profitability), note: marginNote(profitMargin) },
-      { label: '財務安全性', score: Math.round(safety), note: debtNote(debtRatio) },
-      { label: '競爭優勢', score: Math.round(moat), note: '依市場地位、毛利率與規模綜合評估。' },
-      { label: '估值合理性', score: Math.round(valuation), note: pe ? '本益比約 ' + round(pe, 1) + ' 倍，需與成長率比較。' : '估值資料暫時無法取得。' },
-      { label: '新聞情緒', score: Math.round(newsSentiment), note: '依近期新聞標題與摘要做初步情緒分類。' },
-      { label: '長期潛力', score: Math.round(longTerm), note: '綜合成長、獲利、財務體質與產業趨勢。' }
+      { label: '成長性', score: Math.round(growth), note: growthNote(revenueGrowth, technical) },
+      { label: '獲利能力', score: Math.round(profitability), note: marginNote(profitMargin, grossMargin, quote.eps) },
+      { label: '財務安全性', score: Math.round(safety), note: debtNote(debtRatio, technical, latest.freeCashFlow) },
+      { label: '競爭優勢', score: Math.round(moat), note: moatNote(quote, grossMargin) },
+      { label: '估值合理性', score: Math.round(valuation), note: valuationNote(pe, revenueGrowth, technical) },
+      { label: '新聞情緒', score: Math.round(newsSentiment), note: news.length ? '近 ' + news.length + ' 則新聞情緒均值為 ' + (newsScoreRaw > 0 ? '偏正面' : newsScoreRaw < 0 ? '偏負面' : '中性') + '。' : '新聞資料不足，暫以中性偏低信心處理。' },
+      { label: '長期潛力', score: Math.round(longTerm), note: '綜合基本面、價格趨勢、風險與護城河；資料信心約 ' + confidence + '/100。' }
     ]
   };
 }
@@ -612,57 +827,82 @@ function computeScore(quote, financials, news) {
 function clampScore(v) { return Math.max(0, Math.min(100, Math.round(v))); }
 function numOr(v, fallback) { const x = n(v); return x === null ? fallback : x; }
 function round(v, d) { const p = Math.pow(10, d || 0); return Math.round(v * p) / p; }
-function growthNote(v) { if (v === null || v === undefined) return '成長資料暫時無法取得。'; if (v > 0.15) return '營收或獲利成長動能較強。'; if (v > 0) return '仍有成長，但幅度需持續觀察。'; return '成長動能偏弱或處於修正期。'; }
-function marginNote(v) { if (v === null || v === undefined) return '利潤率資料暫時無法取得。'; if (v > 0.2) return '淨利率較高，顯示獲利品質佳。'; if (v > 0.05) return '具備獲利能力，但仍需觀察費用與毛利率。'; return '利潤率偏低或獲利波動較大。'; }
-function debtNote(v) { if (v === null || v === undefined) return '負債比資料暫時無法取得。'; if (v < 0.45) return '資產負債結構相對穩健。'; if (v < 0.7) return '負債處於可觀察區間，需留意現金流。'; return '負債比偏高，財務安全性需審慎評估。'; }
+function growthNote(v, technical) { if (v !== null && v !== undefined) { if (v > 0.15) return '營收成長約 ' + displayPercent(v) + '，成長動能較強。'; if (v > 0) return '營收仍成長約 ' + displayPercent(v) + '，但幅度需追蹤。'; return '營收成長約 ' + displayPercent(v) + '，目前偏弱或處於修正。'; } if (technical && technical.return1y !== null) return '完整營收資料不足，改用一年股價趨勢輔助；一年報酬約 ' + displayPercent(technical.return1y) + '。'; return '成長資料暫時無法取得。'; }
+function marginNote(v, gm, eps) { if (v !== null && v !== undefined) return v > 0.2 ? '淨利率約 ' + displayPercent(v) + '，獲利品質較佳。' : v > 0.05 ? '淨利率約 ' + displayPercent(v) + '，具備獲利能力但需看費用控制。' : '淨利率約 ' + displayPercent(v) + '，獲利空間偏薄。'; if (gm !== null && gm !== undefined) return '缺淨利率資料，毛利率約 ' + displayPercent(gm) + '，可初步觀察產品定價能力。'; if (eps !== null && eps !== undefined) return '利潤率不足，EPS 約 ' + displayNum(eps) + '，僅能粗略判斷是否具獲利。'; return '利潤率資料暫時無法取得。'; }
+function debtNote(v, technical, fcf) { if (v !== null && v !== undefined) return v < 0.45 ? '負債比約 ' + displayPercent(v) + '，資產負債結構相對穩健。' : v < 0.7 ? '負債比約 ' + displayPercent(v) + '，需搭配現金流觀察。' : '負債比約 ' + displayPercent(v) + '，財務槓桿偏高。'; if (fcf !== null && fcf !== undefined) return '負債資料不足，自由現金流為 ' + fmtMoney(fcf) + '，可作為安全性輔助訊號。'; if (technical && technical.maxDrawdown !== null) return '資產負債資料不足，改以股價最大回撤 ' + displayPercent(technical.maxDrawdown) + ' 觀察市場風險。'; return '負債比資料暫時無法取得。'; }
+function moatNote(quote, gm) { const parts=[]; if (quote.marketCap) parts.push('市值規模 ' + fmtMoney(quote.marketCap, quote.currency)); if (gm) parts.push('毛利率 ' + displayPercent(gm)); if (quote.averageVolume) parts.push('流動性較佳'); return parts.length ? parts.join('，') + '。' : '依產業地位與產品差異化做保守評估。'; }
+function valuationNote(pe, growth, technical) { if (pe) return '本益比約 ' + round(pe, 1) + ' 倍' + (growth ? '，搭配營收成長 ' + displayPercent(growth) + ' 判斷估值支撐。' : '，需與同業及成長率比較。'); if (technical && technical.return1y !== null) return '缺少本益比資料，若一年漲幅已達 ' + displayPercent(technical.return1y) + '，需留意預期是否過熱。'; return '估值資料暫時無法取得。'; }
 
-function buildAdvantages(symbol, quote, hints, financials) {
+
+function buildAdvantages(symbol, quote, hints, financials, technical) {
+  const latest = financials[financials.length - 1] || {};
   const list = [];
-  if (hints.advantages) hints.advantages.forEach(x => list.push({ title: x, text: '此項可形成差異化競爭力，但仍需用財報與訂單趨勢驗證。' }));
-  if (quote.marketCap) list.push({ title: '市場地位', text: '市值規模顯示公司在資本市場具一定能見度與流動性。' });
-  if ((quote.grossMargin || (financials[financials.length-1] || {}).grossMargin) > 0.35) list.push({ title: '毛利率優勢', text: '毛利率相對較高，通常代表產品差異化或議價能力較好。' });
-  if ((quote.revenueGrowth || 0) > 0.08) list.push({ title: '成長潛力', text: '近期營收成長率較佳，顯示需求或產品週期仍有支撐。' });
-  list.push({ title: '產品競爭力', text: hints.products && hints.products !== '資料暫時無法取得' ? '核心產品涵蓋：' + hints.products + '。' : '產品細節需參考公司公告與年報。' });
-  list.push({ title: '長期護城河', text: '若公司具規模、品牌、技術或客戶黏著度，長期可降低競爭衝擊。' });
-  return list.slice(0, 8);
+  if (hints.advantages) hints.advantages.forEach(x => list.push({ title: x, text: '此項是公司相對同業的重要差異化來源，需搭配訂單、毛利率與現金流驗證。' }));
+  if (quote.marketCap) list.push({ title: '市場地位', text: '目前市值約 ' + fmtMoney(quote.marketCap, quote.currency) + '，代表資本市場關注度與流動性具一定基礎。' });
+  const gm = quote.grossMargin ?? latest.grossMargin;
+  if (gm !== null && gm !== undefined) list.push({ title: gm > 0.35 ? '毛利率優勢' : '毛利率觀察', text: '毛利率約 ' + displayPercent(gm) + '，可用來判斷產品差異化與議價能力。' });
+  const rg = quote.revenueGrowth ?? (financials.length > 1 && latest.revenue && financials[financials.length-2].revenue ? (latest.revenue - financials[financials.length-2].revenue) / financials[financials.length-2].revenue : null);
+  if (rg !== null && rg !== undefined) list.push({ title: rg > 0 ? '成長動能' : '成長修正後的觀察點', text: '營收成長約 ' + displayPercent(rg) + '，可追蹤是否能延續到 EPS 與現金流。' });
+  if (technical && technical.return1y !== null) list.push({ title: '市場趨勢訊號', text: '一年股價報酬約 ' + displayPercent(technical.return1y) + '，相對反映市場對基本面與題材的定價變化。' });
+  if (latest.freeCashFlow !== null && latest.freeCashFlow !== undefined) list.push({ title: '自由現金流', text: '最新自由現金流為 ' + fmtMoney(latest.freeCashFlow, quote.currency) + '，可觀察公司自我造血能力。' });
+  if (hints.products && hints.products !== '資料暫時無法取得') list.push({ title: '產品競爭力', text: '核心產品涵蓋：' + hints.products + '。' });
+  if (!list.length) list.push({ title: '資料待補', text: '免費資料源目前不足，建議補充年報、法說會與財報資料後再做完整判斷。' });
+  return dedupeByTitle(list).slice(0, 8);
 }
 
-function buildRisks(symbol, quote, hints, financials) {
+function dedupeByTitle(list) {
+  const seen = new Set();
+  return list.filter(x => { if (seen.has(x.title)) return false; seen.add(x.title); return true; });
+}
+
+function buildRisks(symbol, quote, hints, financials, technical) {
+  const latest = financials[financials.length - 1] || {};
   const pe = quote.pe || quote.forwardPe;
+  const rg = quote.revenueGrowth ?? (financials.length > 1 && latest.revenue && financials[financials.length-2].revenue ? (latest.revenue - financials[financials.length-2].revenue) / financials[financials.length-2].revenue : null);
   const short = [];
   const mid = [];
   const long = [];
-  if (pe && pe > 35) short.push({ title: '估值偏高', impact: '若成長不如預期，股價評價可能被下修。' });
-  short.push({ title: '市場波動', impact: '利率、匯率、資金流向與短線情緒可能造成股價震盪。' });
-  short.push({ title: '新聞與財報落差', impact: '若市場預期過高，即使財報成長也可能出現短線賣壓。' });
-  mid.push({ title: '競爭加劇', impact: '同業價格競爭或新產品替代可能壓縮毛利率。' });
-  mid.push({ title: '成長放緩', impact: '若核心市場成熟，營收與 EPS 成長可能下降。' });
-  mid.push({ title: '供應鏈風險', impact: '原物料、產能、物流與客戶集中可能影響交付與成本。' });
-  long.push({ title: '技術替代風險', impact: '長期若技術路線改變，公司需持續研發投入。' });
-  long.push({ title: '法規與地緣政治', impact: '跨國營運可能受出口管制、稅務、反壟斷或地緣衝突影響。' });
-  long.push({ title: '財務結構風險', impact: '若自由現金流惡化或負債提高，長期投資彈性會下降。' });
-  return { short, mid, long };
+  if (pe && pe > 35) short.push({ title: '估值偏高', impact: '本益比較高，若成長不如預期，評價可能快速收斂。' });
+  if (technical && technical.return3m !== null && technical.return3m < -0.12) short.push({ title: '短線動能轉弱', impact: '近三個月股價修正較明顯，可能反映市場預期降溫或資金移轉。' });
+  if (technical && technical.volatility !== null && technical.volatility > 0.45) short.push({ title: '波動度偏高', impact: '年化波動度約 ' + displayPercent(technical.volatility) + '，短期價格震盪可能較大。' });
+  if (!short.length) short.push({ title: '市場情緒與消息面', impact: '即使基本面穩定，利率、匯率、產業消息與資金流仍可能造成短線波動。' });
+  if (rg !== null && rg < 0) mid.push({ title: '成長放緩', impact: '營收成長約 ' + displayPercent(rg) + '，若持續下滑可能壓抑 EPS 與估值。' });
+  if (latest.grossMargin !== null && latest.grossMargin !== undefined && latest.grossMargin < 0.2) mid.push({ title: '毛利率壓力', impact: '毛利率偏低，若價格競爭或成本上升，獲利彈性可能受限。' });
+  mid.push({ title: '競爭加劇', impact: '同業新品、價格競爭或客戶轉單可能影響市占率與毛利率。' });
+  if (latest.debtRatio !== null && latest.debtRatio !== undefined && latest.debtRatio > 0.65) mid.push({ title: '財務槓桿偏高', impact: '負債比偏高時，升息或景氣下行會降低財務彈性。' });
+  if (String(hints.industry || '').includes('半導體')) long.push({ title: '半導體循環與資本支出', impact: '需求循環、庫存調整與先進製程投資都可能造成長期獲利波動。' });
+  else if (String(hints.industry || '').includes('金融')) long.push({ title: '利率與信用循環', impact: '金融股長期受利率、信用成本、資本適足率與市場波動影響。' });
+  else if (String(hints.industry || '').includes('電動車')) long.push({ title: '技術替代與價格戰', impact: '電動車產業競爭快速，價格、電池技術與自動駕駛進展會影響長期市占。' });
+  else long.push({ title: '產業週期與技術替代', impact: '長期需持續投入研發、品牌或通路，否則可能被新技術或新競爭者取代。' });
+  long.push({ title: '法規與地緣政治', impact: '跨國營運、供應鏈與出口管制可能影響營收、成本與客戶結構。' });
+  if (latest.freeCashFlow !== null && latest.freeCashFlow !== undefined && latest.freeCashFlow < 0) long.push({ title: '自由現金流轉弱', impact: '自由現金流為負代表投資或營運資金壓力較高，需觀察是否為一次性因素。' });
+  return { short: short.slice(0,3), mid: mid.slice(0,3), long: long.slice(0,3) };
 }
 
-function buildReport(symbol, quote, hints, financials, news, score, competitors) {
+function buildReport(symbol, quote, hints, financials, news, score, competitors, technical) {
   const name = quote.name || quote.shortName || symbol;
   const latest = financials[financials.length - 1] || {};
-  const highlights = buildAdvantages(symbol, quote, hints, financials).slice(0, 5).map(x => x.title + '：' + x.text);
-  const risks = buildRisks(symbol, quote, hints, financials);
+  const prev = financials[financials.length - 2] || {};
+  const rg = latest.revenue && prev.revenue ? (latest.revenue - prev.revenue) / prev.revenue : quote.revenueGrowth;
+  const highlights = buildAdvantages(symbol, quote, hints, financials, technical).slice(0, 5).map(x => x.title + '：' + x.text);
+  const risks = buildRisks(symbol, quote, hints, financials, technical);
   const allRisks = risks.short.concat(risks.mid).concat(risks.long).slice(0, 6).map(x => x.title + '：' + x.impact);
   const newsText = news.length ? news.slice(0, 5).map(x => x.title + '（' + x.sentiment + '）').join('；') : '近期新聞資料暫時無法取得。';
-  const compText = competitors.length ? competitors.map(c => c.symbol).join('、') : '資料暫時無法取得';
+  const compText = competitors.length ? competitors.map(c => c.symbol + (c.pe ? ' PE ' + round(c.pe,1) : '')).join('、') : '資料暫時無法取得';
+  const trendText = technical && technical.return1y !== null ? '一年股價報酬約 ' + displayPercent(technical.return1y) + '，最大回撤約 ' + displayPercent(technical.maxDrawdown) + '。' : '股價趨勢資料暫時不足。';
+  const finText = financials.length ? '最新年度營收為 ' + fmtMoney(latest.revenue, quote.currency) + '，營收成長約 ' + displayPercent(rg) + '，淨利為 ' + fmtMoney(latest.netIncome, quote.currency) + '，自由現金流為 ' + fmtMoney(latest.freeCashFlow, quote.currency) + '。' : '完整年度財報資料暫時無法由免費資料源取得，因此本次分析會提高價格趨勢、估值與新聞訊號的權重。';
   return [
-    { title: '1. 公司摘要', body: describeCompany(symbol, quote, hints) },
+    { title: '1. 公司摘要', body: describeCompany(symbol, quote, hints, technical) },
     { title: '2. 投資亮點', body: highlights.length ? highlights.join('\n') : '資料暫時無法取得。' },
-    { title: '3. 財務表現分析', body: '近年財務資料顯示，最新年度營收為 ' + fmtMoney(latest.revenue, quote.currency) + '，淨利為 ' + fmtMoney(latest.netIncome, quote.currency) + '，自由現金流為 ' + fmtMoney(latest.freeCashFlow, quote.currency) + '。毛利率、淨利率與現金流若能維持穩定，代表公司獲利品質較佳；若出現大幅波動，需回頭檢查景氣循環、成本與一次性因素。' },
-    { title: '4. 產業與競爭分析', body: name + ' 所處產業為 ' + (hints.industry || '資料暫時無法取得') + '。目前比較對象包含 ' + compText + '。相對優勢需從毛利率、營收成長、ROE 與市值規模判斷；相對弱點則常見於估值、成長放緩或競爭壓力。' },
+    { title: '3. 財務表現分析', body: finText + ' 毛利率為 ' + displayPercent(latest.grossMargin ?? quote.grossMargin) + '，淨利率為 ' + displayPercent(latest.netMargin ?? quote.profitMargin) + '。' },
+    { title: '4. 產業與競爭分析', body: name + ' 所處產業為 ' + (hints.industry || '資料暫時無法取得') + '。目前比較對象包含 ' + compText + '。應優先比較毛利率、營收成長、ROE、自由現金流與估值是否匹配。' },
     { title: '5. 最新新聞影響', body: newsText + '。新聞僅代表短期資訊訊號，仍應與實際財報、管理層展望與產業數據一起判斷。' },
     { title: '6. 主要風險', body: allRisks.join('\n') },
-    { title: '7. AI 綜合評分', body: '整體評分：' + score.overall + '/100。' + score.items.map(x => x.label + ' ' + x.score + ' 分').join('、') + '。此分數是依免費公開資料、財務指標、估值與新聞情緒計算，僅供研究排序，不代表買賣建議。' },
-    { title: '8. 結論', body: name + ' 目前可定位為 ' + (hints.industry || '相關產業') + ' 中具一定市場能見度的公司。若營收、利潤率與自由現金流維持健康，長期基本面較有支撐；但仍需留意估值、產業循環、競爭與總體環境。' }
+    { title: '7. AI 綜合評分', body: '整體評分：' + score.overall + '/100，資料信心：' + score.confidence + '/100。' + score.items.map(x => x.label + ' ' + x.score + ' 分').join('、') + '。此分數會依每檔股票的財務、估值、股價趨勢、波動與新聞情緒動態計算，不代表買賣建議。' },
+    { title: '8. 結論', body: name + ' 目前的關鍵觀察是：' + trendText + ' 若公司能維持成長、利潤率與現金流，同時估值未過度反映預期，研究價值較高；反之需留意估值修正、產業循環與競爭壓力。' }
   ];
 }
+
 
 function fmtMoney(value, currency) {
   const v = n(value);
@@ -685,11 +925,14 @@ function fmtPctNum(value) {
 async function analyze(input) {
   const resolved = await resolveSymbol(input);
   const symbol = resolved.symbol;
-  const [summary, chart] = await Promise.all([
+  const [summary, chart, fastQuote, tsFinancials] = await Promise.all([
     withTimeout(getQuoteSummary(symbol), 3600, {}),
-    withTimeout(getChart(symbol, '1y', '1d'), 3600, { meta: {}, points: [] })
+    withTimeout(getChart(symbol, '1y', '1d'), 3600, { meta: {}, points: [] }),
+    withTimeout(getYahooQuoteFast(symbol), 2600, null),
+    withTimeout(getFinancialTimeseries(symbol), 3600, {})
   ]);
   const quote = quoteFromSummaryAndChart(symbol, summary, chart);
+  mergeQuoteFast(quote, fastQuote);
   const twFallback = symbol.endsWith('.TW') || symbol.endsWith('.TWO') ? await withTimeout(getTaiwanQuoteFallback(symbol), 2400, null) : null;
   if (twFallback) {
     quote.currentPrice = quote.currentPrice ?? twFallback.currentPrice;
@@ -700,35 +943,43 @@ async function analyze(input) {
     quote.exchange = quote.exchange || twFallback.exchange;
     quote.currency = quote.currency || twFallback.currency;
   }
-  const financials = buildFinancials(summary);
+  let financials = mergeFinancialRows(buildFinancials(summary || {}), buildFinancialsFromTimeseries(tsFinancials || {}));
   const profile = summary.assetProfile || {};
   quote.profile = profile;
   quote.name = quote.name || resolved.name || resolved.shortName || symbol;
   quote.shortName = quote.shortName || resolved.shortName || quote.name;
   quote.exchange = quote.exchange || resolved.exchange;
   quote.industry = profile.industry || resolved.industry || null;
+  const technical = computeTechnical(chart.points, quote);
   const hints = getHints(symbol, resolved, quote);
   const [news, competitors] = await Promise.all([
-    withTimeout(getNews(symbol, quote.name), 2200, []),
-    withTimeout(buildCompetitors(symbol, hints), 2500, [])
+    withTimeout(getNews(symbol, quote.name), 2600, []),
+    withTimeout(buildCompetitors(symbol, hints), 3000, [])
   ]);
-  const score = computeScore(quote, financials, news);
-  const advantages = buildAdvantages(symbol, quote, hints, financials);
-  const risks = buildRisks(symbol, quote, hints, financials);
-  const report = buildReport(symbol, quote, hints, financials, news, score, competitors);
+  const score = computeScore(quote, financials, news, technical);
+  const advantages = buildAdvantages(symbol, quote, hints, financials, technical);
+  const risks = buildRisks(symbol, quote, hints, financials, technical);
+  const report = buildReport(symbol, quote, hints, financials, news, score, competitors, technical);
   const latestFinancial = financials[financials.length - 1] || {};
   return {
     ok: true,
     query: input,
     updatedAt: new Date().toISOString(),
     quote,
+    technical,
+    dataQuality: {
+      financialYears: financials.length,
+      pricePoints: chart.points.length,
+      newsCount: news.length,
+      scoreConfidence: score.confidence
+    },
     company: {
       name: quote.name || symbol,
       fullName: quote.name || resolved.name || symbol,
       symbol,
       exchange: quote.exchange || resolved.exchange || '資料暫時無法取得',
       industry: hints.industry || '資料暫時無法取得',
-      description: profile.longBusinessSummary || describeCompany(symbol, quote, hints),
+      description: profile.longBusinessSummary || describeCompany(symbol, quote, hints, technical),
       products: hints.products,
       businessModel: hints.model,
       revenueSources: hints.products,
@@ -736,7 +987,7 @@ async function analyze(input) {
       management: hints.management,
       founded: hints.founded,
       headquarters: hints.headquarters,
-      aiSummary: describeCompany(symbol, quote, hints)
+      aiSummary: describeCompany(symbol, quote, hints, technical)
     },
     metrics: {
       price: quote.currentPrice,
@@ -745,30 +996,56 @@ async function analyze(input) {
       marketCap: quote.marketCap,
       pe: quote.pe || quote.forwardPe,
       pb: quote.pb,
-      eps: quote.eps,
+      eps: quote.eps ?? latestFinancial.eps,
       sector: hints.industry,
       currency: quote.currency,
-      grossMargin: quote.grossMargin || latestFinancial.grossMargin,
-      netMargin: quote.profitMargin || latestFinancial.netMargin,
+      grossMargin: quote.grossMargin ?? latestFinancial.grossMargin,
+      netMargin: quote.profitMargin ?? latestFinancial.netMargin,
       roe: latestFinancial.roe,
       roa: latestFinancial.roa,
       debtRatio: latestFinancial.debtRatio,
-      freeCashFlow: latestFinancial.freeCashFlow
+      freeCashFlow: latestFinancial.freeCashFlow,
+      oneYearReturn: technical.return1y,
+      volatility: technical.volatility,
+      maxDrawdown: technical.maxDrawdown
     },
     financials,
     chart: chart.points,
     charts: buildChartSeries(financials, competitors, chart.points, quote),
     news,
     competitors,
+    competitorSummary: buildCompetitorSummary(quote, competitors, hints),
     advantages,
     risks,
-    financialAnalysis: buildFinancialAnalysis(quote, financials),
+    financialAnalysis: buildFinancialAnalysis(quote, financials, technical),
     score,
-    oneLineSummary: '目前 AI 評分為 ' + score.overall + '/100，重點在於成長、獲利、估值與風險是否能互相匹配。',
+    oneLineSummary: buildOneLineSummary(quote, hints, score, technical, financials),
     report,
     disclaimer: '本平台提供之內容僅作為研究與資訊整理參考，不構成任何投資建議。投資有風險，請自行判斷並諮詢專業人士。'
   };
 }
+
+function buildOneLineSummary(quote, hints, score, technical, financials) {
+  const trend = technical && technical.return1y !== null ? '一年報酬 ' + displayPercent(technical.return1y) : '股價趨勢資料不足';
+  const pe = quote.pe || quote.forwardPe;
+  const val = pe ? '本益比約 ' + round(pe, 1) + ' 倍' : '估值資料不足';
+  const latest = financials[financials.length - 1] || {};
+  const margin = (latest.netMargin ?? quote.profitMargin) !== null && (latest.netMargin ?? quote.profitMargin) !== undefined ? '淨利率 ' + displayPercent(latest.netMargin ?? quote.profitMargin) : '獲利率資料不足';
+  return 'AI 評分 ' + score.overall + '/100（資料信心 ' + score.confidence + '/100）：' + trend + '、' + val + '、' + margin + '，需搭配產業循環與新聞風險判斷。';
+}
+
+function buildCompetitorSummary(quote, competitors, hints) {
+  if (!competitors || !competitors.length) return '同業資料暫時不足，建議補充產業同業清單後再比較估值、成長率與獲利能力。';
+  const pe = quote.pe || quote.forwardPe;
+  const validPe = competitors.map(c => n(c.pe)).filter(v => v !== null);
+  const avgPe = validPe.length ? validPe.reduce((a,b)=>a+b,0)/validPe.length : null;
+  const validGrowth = competitors.map(c => n(c.growth)).filter(v => v !== null);
+  const avgGrowth = validGrowth.length ? validGrowth.reduce((a,b)=>a+b,0)/validGrowth.length : null;
+  const peText = pe && avgPe ? '本公司本益比約 ' + round(pe,1) + ' 倍，同業平均約 ' + round(avgPe,1) + ' 倍；' + (pe > avgPe ? '估值相對偏高，需要更強成長支撐。' : '估值相對不高，可再檢查成長與風險。') : '本益比同業資料不足；';
+  const growthText = avgGrowth !== null ? '同業平均成長率約 ' + displayPercent(avgGrowth) + '，可用來判斷公司是否跑贏同業。' : '成長率同業資料不足。';
+  return peText + growthText + ' 核心比較重點是市值規模、毛利率、淨利率、ROE、成長率與主要風險是否互相匹配。';
+}
+
 
 function buildChartSeries(financials, competitors, pricePoints, quote) {
   return {
@@ -778,21 +1055,31 @@ function buildChartSeries(financials, competitors, pricePoints, quote) {
     eps: financials.map(x => ({ date: x.year, value: x.eps })),
     grossMargin: financials.map(x => ({ date: x.year, value: fmtPctNum(x.grossMargin) })),
     cashFlow: financials.map(x => ({ date: x.year, value: x.freeCashFlow || x.cashFlow })),
-    pe: financials.map((x, i) => ({ date: x.year, value: quote.pe ? quote.pe * (0.9 + i * 0.03) : null })),
-    competitorRevenue: competitors.map(x => ({ label: x.symbol, value: x.revenue }))
+    pe: quote.pe ? [{ date: '目前', value: quote.pe }] : [],
+    competitorRevenue: competitors.map(x => ({ label: x.symbol, value: x.revenue || x.marketCap }))
   };
 }
 
-function buildFinancialAnalysis(quote, financials) {
+function buildFinancialAnalysis(quote, financials, technical) {
   const latest = financials[financials.length - 1] || {};
   const prev = financials[financials.length - 2] || {};
   const revGrowth = latest.revenue && prev.revenue ? (latest.revenue - prev.revenue) / prev.revenue : quote.revenueGrowth;
+  const profitText = financials.length
+    ? '淨利為 ' + fmtMoney(latest.netIncome, quote.currency) + '，毛利率約 ' + displayPercent(latest.grossMargin ?? quote.grossMargin) + '，淨利率約 ' + displayPercent(latest.netMargin ?? quote.profitMargin) + '。' + ((latest.netMargin ?? quote.profitMargin) > 0.15 ? '獲利品質偏強。' : '需觀察產品組合、成本與費用率。')
+    : '年度財報資料暫時無法取得，因此無法完整判斷利潤結構；目前只能依 EPS、本益比與股價趨勢做輔助觀察。';
+  const growthText = financials.length
+    ? '營收成長約 ' + displayPercent(revGrowth) + '，EPS 為 ' + displayNum(latest.eps ?? quote.eps) + '。' + (revGrowth > 0 ? '若淨利與 EPS 同步成長，成長品質較佳。' : '若成長持續放緩，估值可能承壓。')
+    : '營收時間序列不足；' + (technical && technical.return1y !== null ? '近一年股價報酬約 ' + displayPercent(technical.return1y) + '，可反映市場對成長預期的變化，但不能取代財報。' : '股價趨勢資料也不足，建議補充財報後再判斷。');
+  const safetyText = financials.length
+    ? '負債比約 ' + displayPercent(latest.debtRatio) + '，自由現金流為 ' + fmtMoney(latest.freeCashFlow, quote.currency) + '。' + (latest.freeCashFlow > 0 ? '現金流為正，財務彈性較佳。' : '需觀察是否為資本支出、營運資金或獲利下滑造成。')
+    : '資產負債與現金流資料不足；' + (technical && technical.maxDrawdown !== null ? '市場風險可先看最大回撤約 ' + displayPercent(technical.maxDrawdown) + ' 與年化波動約 ' + displayPercent(technical.volatility) + '。' : '暫無足夠資料評估財務安全性。');
   return [
-    { title: '獲利能力', text: '淨利為 ' + fmtMoney(latest.netIncome, quote.currency) + '，毛利率約 ' + displayPercent(latest.grossMargin || quote.grossMargin) + '，淨利率約 ' + displayPercent(latest.netMargin || quote.profitMargin) + '。若利潤率能維持穩定，代表產品組合與成本控制較健康。' },
-    { title: '成長能力', text: '營收成長約 ' + displayPercent(revGrowth) + '，EPS 為 ' + displayNum(latest.eps || quote.eps) + '。需觀察營收、淨利與 EPS 是否同步成長，避免只有營收成長但獲利沒有改善。' },
-    { title: '財務安全性', text: '負債比約 ' + displayPercent(latest.debtRatio) + '，自由現金流為 ' + fmtMoney(latest.freeCashFlow, quote.currency) + '。若現金流長期為正，通常代表公司較有能力支應投資、配息與景氣循環。' }
+    { title: '獲利能力', text: profitText },
+    { title: '成長能力', text: growthText },
+    { title: '財務安全性', text: safetyText }
   ];
 }
+
 
 function displayPercent(v) { const x = n(v); return x === null ? '資料暫時無法取得' : round(x * 100, 2) + '%'; }
 function displayNum(v) { const x = n(v); return x === null ? '資料暫時無法取得' : String(round(x, 2)); }
@@ -848,7 +1135,7 @@ function pathFor(points,w,h){const vals=points.map(p=>Number(p.value)).filter(v=
 function lineChart(points,unit){points=(points||[]).filter(p=>p&&p.value!==null&&p.value!==undefined&&!isNaN(Number(p.value)));if(points.length<2)return '<div class="empty">'+unavailable+'</div>';const w=640,h=230,d=pathFor(points,w,h);const vals=points.map(p=>Number(p.value));const last=vals[vals.length-1];const first=vals[0];const good=last>=first;return '<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none"><defs><linearGradient id="grad" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="'+(good?'#22c55e':'#ef4444')+'" stop-opacity=".28"/><stop offset="1" stop-color="'+(good?'#22c55e':'#ef4444')+'" stop-opacity="0"/></linearGradient></defs><line class="axis" x1="14" y1="40" x2="626" y2="40"/><line class="axis" x1="14" y1="115" x2="626" y2="115"/><line class="axis" x1="14" y1="190" x2="626" y2="190"/><path d="'+d+' L 626 214 L 14 214 Z" class="area"/><path d="'+d+'" class="line" style="stroke:'+(good?'#22c55e':'#ef4444')+'"/><text x="18" y="26" fill="#91a4bd" font-size="18">最新 '+fmtNum(last,2)+(unit||'')+'</text></svg>'}
 function barChart(points,unit){points=(points||[]).filter(p=>p&&p.value!==null&&p.value!==undefined&&!isNaN(Number(p.value)));if(!points.length)return '<div class="empty">'+unavailable+'</div>';const w=640,h=230,pad=28;const vals=points.map(p=>Number(p.value));const max=Math.max(...vals.map(Math.abs),1);const bw=(w-pad*2)/points.length*0.62;let bars='';points.forEach((p,i)=>{const val=Number(p.value),x=pad+(w-pad*2)*(i/points.length)+bw*.3,bh=Math.max(3,Math.abs(val)/max*(h-70)),y=val>=0?h-pad-bh:h-pad;bars+='<rect class="bar" x="'+x.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+bw.toFixed(1)+'" height="'+bh.toFixed(1)+'" rx="5"/><text x="'+(x+bw/2).toFixed(1)+'" y="218" fill="#91a4bd" font-size="15" text-anchor="middle">'+escapeHtml(p.date||p.label||'')+'</text>'});return '<svg viewBox="0 0 '+w+' '+h+'" preserveAspectRatio="none"><line class="axis" x1="14" y1="202" x2="626" y2="202"/>'+bars+'</svg>'}
 function render(data){current=data;$('app').classList.remove('hidden');$('updatedAt').textContent=new Date(data.updatedAt).toLocaleString('zh-TW');$('marketBadge').textContent=(data.company.exchange||'--')+'｜'+(data.company.industry||'--');$('name').textContent=data.company.name;$('symbolLine').textContent=data.company.symbol+' ｜ '+(data.quote.currency||'');$('price').textContent=fmtMoney(data.metrics.price,data.metrics.currency).replace('百萬','M');$('change').className='change '+clsChange(data.metrics.change);$('change').textContent=(Number(data.metrics.change)>=0?'+':'')+fmtNum(data.metrics.change,2)+' / '+(Number(data.metrics.changePercent)>=0?'+':'')+fmtNum(data.metrics.changePercent,2)+'%';$('desc').textContent=data.company.description||unavailable;$('scoreRing').style.setProperty('--score',data.score.overall);$('scoreNum').textContent=data.score.overall;
-$('metrics').innerHTML=metric('市值',fmtMoney(data.metrics.marketCap,data.metrics.currency))+metric('本益比',fmtNum(data.metrics.pe,2))+metric('EPS',fmtNum(data.metrics.eps,2))+metric('股價淨值比',fmtNum(data.metrics.pb,2))+metric('毛利率',fmtPct(data.metrics.grossMargin))+metric('ROE',fmtPct(data.metrics.roe))+metric('負債比',fmtPct(data.metrics.debtRatio))+metric('自由現金流',fmtMoney(data.metrics.freeCashFlow,data.metrics.currency));
+$('metrics').innerHTML=metric('市值',fmtMoney(data.metrics.marketCap,data.metrics.currency))+metric('本益比',fmtNum(data.metrics.pe,2))+metric('EPS',fmtNum(data.metrics.eps,2))+metric('股價淨值比',fmtNum(data.metrics.pb,2))+metric('毛利率',fmtPct(data.metrics.grossMargin))+metric('ROE',fmtPct(data.metrics.roe))+metric('負債比',fmtPct(data.metrics.debtRatio))+metric('一年報酬',fmtPct(data.metrics.oneYearReturn))+metric('波動度',fmtPct(data.metrics.volatility))+metric('自由現金流',fmtMoney(data.metrics.freeCashFlow,data.metrics.currency));
 const facts=[['公司全名',data.company.fullName],['股票代碼',data.company.symbol],['所屬交易所',data.company.exchange],['所屬產業',data.company.industry],['主要產品或服務',data.company.products],['商業模式',data.company.businessModel],['主要收入來源',data.company.revenueSources],['主要市場',data.company.mainMarkets],['重要管理層',data.company.management],['公司成立時間',data.company.founded],['總部所在地',data.company.headquarters]];$('facts').innerHTML=facts.map(f=>'<div class="fact"><b>'+escapeHtml(f[0])+'</b><span>'+escapeHtml(f[1]||unavailable)+'</span></div>').join('');$('aiSummary').textContent=data.company.aiSummary||unavailable;
 const charts=[['股價走勢圖',lineChart(data.charts.price,'')],['營收趨勢圖',barChart(data.charts.revenue,'')],['淨利趨勢圖',barChart(data.charts.netIncome,'')],['EPS 趨勢圖',lineChart(data.charts.eps,'')],['毛利率變化圖',lineChart(data.charts.grossMargin,'%')],['現金流變化圖',barChart(data.charts.cashFlow,'')],['本益比變化圖',lineChart(data.charts.pe,'')],['競爭對手財務比較圖',barChart(data.charts.competitorRevenue,'')]];$('chartGrid').innerHTML=charts.map(c=>'<div class="chartCard"><div class="chartTitle"><span>'+c[0]+'</span></div><div class="chartWrap">'+c[1]+'</div></div>').join('');
 $('analysis').innerHTML=(data.financialAnalysis||[]).map(a=>'<article><h4>'+escapeHtml(a.title)+'</h4><p>'+escapeHtml(a.text)+'</p></article>').join('');renderFinancialTable(data);$('advantages').innerHTML=(data.advantages||[]).map(x=>'<div class="pill"><b>'+escapeHtml(x.title)+'</b><span>'+escapeHtml(x.text)+'</span></div>').join('');$('oneLine').textContent=data.oneLineSummary||unavailable;renderScore(data);renderNews(data);renderCompetitors(data);renderRisks(data);renderReport(data)}
@@ -856,7 +1143,7 @@ function metric(k,v){return '<div class="metric"><span>'+escapeHtml(k)+'</span><
 function renderFinancialTable(data){const rows=data.financials||[];const headers=['年度','營收','毛利','毛利率','營業利益','淨利','EPS','現金流','資產','負債','股東權益','ROE','ROA','負債比','自由現金流'];$('financialTable').innerHTML='<thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr><td>'+r.year+'</td><td>'+fmtMoney(r.revenue,data.metrics.currency)+'</td><td>'+fmtMoney(r.grossProfit,data.metrics.currency)+'</td><td>'+fmtPct(r.grossMargin)+'</td><td>'+fmtMoney(r.operatingIncome,data.metrics.currency)+'</td><td>'+fmtMoney(r.netIncome,data.metrics.currency)+'</td><td>'+fmtNum(r.eps,2)+'</td><td>'+fmtMoney(r.cashFlow,data.metrics.currency)+'</td><td>'+fmtMoney(r.assets,data.metrics.currency)+'</td><td>'+fmtMoney(r.liabilities,data.metrics.currency)+'</td><td>'+fmtMoney(r.equity,data.metrics.currency)+'</td><td>'+fmtPct(r.roe)+'</td><td>'+fmtPct(r.roa)+'</td><td>'+fmtPct(r.debtRatio)+'</td><td>'+fmtMoney(r.freeCashFlow,data.metrics.currency)+'</td></tr>').join('')+'</tbody>'}
 function renderScore(data){$('scoreList').innerHTML=data.score.items.map(x=>'<div class="scoreItem"><b>'+escapeHtml(x.label)+'</b><div><div class="barTrack"><div class="barFill" style="width:'+x.score+'%"></div></div><small style="color:var(--muted)">'+escapeHtml(x.note)+'</small></div><b>'+x.score+'</b></div>').join('')}
 function renderNews(data){const cats=['全部'].concat([...new Set((data.news||[]).map(n=>n.category))]);$('newsTabs').innerHTML=cats.map(c=>'<button class="'+(c===currentNewsCat?'active':'')+'" data-cat="'+escapeHtml(c)+'">'+escapeHtml(c)+'</button>').join('');document.querySelectorAll('#newsTabs button').forEach(b=>b.onclick=()=>{currentNewsCat=b.dataset.cat;renderNews(current)});const list=(data.news||[]).filter(n=>currentNewsCat==='全部'||n.category===currentNewsCat);$('newsList').innerHTML=list.length?list.map(n=>'<article class="news"><h4>'+escapeHtml(n.title)+'</h4><div class="newsMeta"><span>'+escapeHtml(n.date||unavailable)+'</span><span>'+escapeHtml(n.source||unavailable)+'</span><span class="tag '+escapeHtml(n.sentiment)+'">'+escapeHtml(n.sentiment)+'</span><span>'+escapeHtml(n.category||'')+'</span></div><p>'+escapeHtml(n.summary||unavailable)+'</p><p><b>可能影響：</b>'+escapeHtml(n.impact||unavailable)+'</p></article>').join(''):'<div class="empty" style="height:110px">新聞資料暫時無法取得</div>'}
-function renderCompetitors(data){const h=['公司名稱','股票代碼','市值','營收','毛利率','淨利率','EPS','本益比','ROE','成長率','市場定位','核心優勢','核心風險'];$('competitorTable').innerHTML='<thead><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+(data.competitors||[]).map(c=>'<tr><td>'+escapeHtml(c.name||unavailable)+'</td><td>'+escapeHtml(c.symbol||'')+'</td><td>'+fmtMoney(c.marketCap,data.metrics.currency)+'</td><td>'+fmtMoney(c.revenue,data.metrics.currency)+'</td><td>'+fmtPct(c.grossMargin)+'</td><td>'+fmtPct(c.netMargin)+'</td><td>'+fmtNum(c.eps,2)+'</td><td>'+fmtNum(c.pe,2)+'</td><td>'+fmtPct(c.roe)+'</td><td>'+fmtPct(c.growth)+'</td><td>'+escapeHtml(c.position||unavailable)+'</td><td>'+escapeHtml(c.advantage||unavailable)+'</td><td>'+escapeHtml(c.risk||unavailable)+'</td></tr>').join('')+'</tbody>';$('competitorSummary').textContent='相對競爭對手，應重點比較毛利率、營收成長、ROE 與估值。若本公司毛利率與現金流優於同業，代表財務體質較穩；若本益比高於同業，則需要更強成長來支撐評價。'}
+function renderCompetitors(data){const h=['公司名稱','股票代碼','市值','營收','毛利率','淨利率','EPS','本益比','ROE','成長率','市場定位','核心優勢','核心風險'];$('competitorTable').innerHTML='<thead><tr>'+h.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+(data.competitors||[]).map(c=>'<tr><td>'+escapeHtml(c.name||unavailable)+'</td><td>'+escapeHtml(c.symbol||'')+'</td><td>'+fmtMoney(c.marketCap,data.metrics.currency)+'</td><td>'+fmtMoney(c.revenue,data.metrics.currency)+'</td><td>'+fmtPct(c.grossMargin)+'</td><td>'+fmtPct(c.netMargin)+'</td><td>'+fmtNum(c.eps,2)+'</td><td>'+fmtNum(c.pe,2)+'</td><td>'+fmtPct(c.roe)+'</td><td>'+fmtPct(c.growth)+'</td><td>'+escapeHtml(c.position||unavailable)+'</td><td>'+escapeHtml(c.advantage||unavailable)+'</td><td>'+escapeHtml(c.risk||unavailable)+'</td></tr>').join('')+'</tbody>';$('competitorSummary').textContent=data.competitorSummary||'同業比較資料暫時不足。'}
 function renderRisks(data){const groups=[['短期風險',data.risks.short],['中期風險',data.risks.mid],['長期風險',data.risks.long]];$('riskGroups').innerHTML=groups.map(g=>'<div class="riskGroup"><h4>'+g[0]+'</h4><ul>'+g[1].map(r=>'<li><b>'+escapeHtml(r.title)+'：</b>'+escapeHtml(r.impact)+'</li>').join('')+'</ul></div>').join('')}
 function renderReport(data){$('reportList').innerHTML=data.report.map(r=>'<article><h4>'+escapeHtml(r.title)+'</h4><p>'+escapeHtml(r.body)+'</p></article>').join('')}
 async function load(q){$('loading').classList.remove('hidden');$('error').classList.add('hidden');$('app').classList.add('hidden');try{const res=await fetch('/api/analyze?q='+encodeURIComponent(q));const data=await res.json();if(!res.ok||!data.ok)throw new Error(data.error||'查詢失敗');currentNewsCat='全部';render(data)}catch(e){$('error').classList.remove('hidden');$('errorMsg').textContent=e.message||'找不到符合的股票，請確認股票代碼或公司名稱是否正確。'}finally{$('loading').classList.add('hidden')}}
